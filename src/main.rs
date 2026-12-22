@@ -6,6 +6,7 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use clap::Parser;
 use reqwest::blocking::{Client, Response};
+use serde_json::Value;
 
 /// A program to verify the language of a file
 #[derive(Parser, Debug)]
@@ -15,12 +16,51 @@ struct Args {
     #[arg(index = 1)]
     file: String,
 
-    #[arg(long, short, default_value = "en_US")]
+    #[arg(long, short, default_value = "en-US")]
     language: String,
 }
 
 #[derive(Debug)]
-struct Mistake {}
+struct Paragraph {
+    line: usize,
+    column: usize,
+    text: String,
+}
+
+#[derive(Debug)]
+struct FileData {
+    word_count: usize,
+    paragraphs: Vec<Paragraph>,
+}
+
+impl FileData {
+    pub fn new(paragaphs: Vec<Paragraph>) -> Self {
+        let mut word_count = 0;
+        for p in &paragaphs {
+            word_count += p.text.split_whitespace().count();
+        }
+        Self {
+            word_count: word_count,
+            paragraphs: paragaphs,
+        }
+    }
+
+    pub fn to_html(&self) -> String {
+        self.paragraphs
+            .iter()
+            .map(|p| format!("<p>{}</p>", p.text))
+            .collect::<Vec<String>>()
+            .join("")
+    }
+}
+
+#[derive(Debug)]
+struct Mistake {
+    paragraph: usize,
+    start: usize,
+    end: usize,
+    suggestions: Vec<String>,
+}
 
 fn read_api_key() -> Result<String> {
     let config_file = match env::var("XDG_CONFIG_HOME") {
@@ -39,22 +79,31 @@ fn read_api_key() -> Result<String> {
     Ok(key.trim().to_owned())
 }
 
-fn read_file(args: &Args) -> Result<Vec<String>> {
-    if !args.file.ends_with(".txt") {
+fn parse_file(filename: &str) -> Result<FileData> {
+    if !filename.ends_with(".txt") {
         bail!("unsupported file type")
     }
-    let content = fs::read_to_string(&args.file)
-        .with_context(|| format!("could not read file {}", args.file))?;
-    Ok(vec![content])
+    let content = fs::read_to_string(filename)
+        .with_context(|| format!("could not read file {}", filename))?;
+    let mut line_index = 0;
+    let mut paragaphs = Vec::new();
+    for line in content.split("\n") {
+        if line.len() == 0 {
+            line_index += 1;
+            continue;
+        }
+        paragaphs.push(Paragraph {
+            line: line_index,
+            column: 0,
+            text: line.to_string(),
+        });
+        line_index += 1;
+    }
+    Ok(FileData::new(paragaphs))
 }
 
-fn make_request(args: &Args, key: &str, text: &Vec<String>) -> Result<Response> {
+fn make_request(args: &Args, key: &str, text: String) -> Result<Response> {
     let client = Client::new();
-    let text = text
-        .iter()
-        .map(|s| format!("<p>{}</p>", s))
-        .collect::<Vec<String>>()
-        .join("");
     let body = serde_json::json!({
         "html": text,
         "language": args.language,
@@ -85,17 +134,80 @@ fn make_token_usage(used: i32, limit: i32) -> String {
     format!("Tokens used: {}/{} {}", used, limit, bar)
 }
 
-fn parse_mistakes(data: String) -> Vec<Mistake> {
-    println!("{}", data);
-    vec![]
+fn parse_mistakes(data: String) -> Result<Vec<Mistake>> {
+    let data: Value = serde_json::from_str(&data).context("failed parsing returned JSON")?;
+    let mut mistakes = Vec::new();
+
+    for mistake in data["mistakes"].as_array().unwrap() {
+        mistakes.push(Mistake {
+            paragraph: mistake["paragraphIndex"]
+                .to_string()
+                .parse::<usize>()
+                .unwrap(),
+            start: mistake["startOffset"].to_string().parse::<usize>().unwrap(),
+            end: mistake["endOffset"].to_string().parse::<usize>().unwrap(),
+            suggestions: mistake["suggestions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect(),
+        });
+    }
+    Ok(mistakes)
+}
+
+fn print_mistakes(mistakes: &Vec<Mistake>, original: &FileData) {
+    for mistake in mistakes {
+        let paragraph = &original.paragraphs[mistake.paragraph];
+        let line = paragraph.line;
+        let column = paragraph.column + mistake.start;
+
+        let mut context = Vec::new();
+        for (i, c) in paragraph.text.chars().enumerate() {
+            if i == column {
+                context.append(&mut vec!['\x1b', '[', '3', '1', 'm']);
+            }
+            if i < column - 1 {
+                if c == ' ' {
+                    context = Vec::new();
+                } else {
+                    context.push(c);
+                }
+            } else if i > mistake.end + 1 {
+                if c == ' ' {
+                    break;
+                } else {
+                    context.push(c);
+                }
+            } else {
+                context.push(c);
+            }
+            if i == mistake.end - 1 {
+                context.append(&mut vec!['\x1b', '[', '0', 'm']);
+            }
+        }
+
+        println!(
+            "In {}:{}: {}",
+            line + 1,
+            column + 1,
+            context.iter().collect::<String>()
+        );
+        print!("Suggestions:");
+        for suggestion in &mistake.suggestions {
+            print!(" \x1b[32m{}\x1b[0m", suggestion);
+        }
+        print!("\n\n");
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let key = read_api_key()?;
 
-    let data = read_file(&args)?;
-    let result = make_request(&args, &key, &data)?;
+    let data = parse_file(&args.file)?;
+    let result = make_request(&args, &key, data.to_html())?;
     let tokens_max = result.headers()["x-ratelimit-ai-credits-limit"]
         .to_str()?
         .parse::<i32>()?;
@@ -103,7 +215,9 @@ fn main() -> Result<()> {
         - result.headers()["x-ratelimit-ai-credits-remaining"]
             .to_str()?
             .parse::<i32>()?;
+    let mistakes = parse_mistakes(result.text()?)?;
+    print_mistakes(&mistakes, &data);
+    println!("\nTotal words: {}", data.word_count);
     println!("{}", make_token_usage(tokens_used, tokens_max));
-    let _mistakes = parse_mistakes(result.text()?);
     Ok(())
 }
