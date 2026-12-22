@@ -80,7 +80,7 @@ fn read_api_key() -> Result<String> {
 }
 
 fn parse_file(filename: &str) -> Result<FileData> {
-    if !filename.ends_with(".txt") {
+    if !(filename.ends_with(".txt") || filename.ends_with(".md")) {
         bail!("unsupported file type")
     }
     let content = fs::read_to_string(filename)
@@ -158,6 +158,11 @@ fn parse_mistakes(data: String) -> Result<Vec<Mistake>> {
 }
 
 fn print_mistakes(mistakes: &Vec<Mistake>, original: &FileData) {
+    if mistakes.len() == 0 {
+        println!("No mistakes found");
+        return;
+    }
+
     for mistake in mistakes {
         let paragraph = &original.paragraphs[mistake.paragraph];
         let line = paragraph.line;
