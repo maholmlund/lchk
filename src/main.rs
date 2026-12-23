@@ -21,45 +21,65 @@ struct Args {
 }
 
 #[derive(Debug)]
-struct Paragraph {
-    line: usize,
-    column: usize,
-    text: String,
-}
-
-#[derive(Debug)]
-struct FileData {
-    word_count: usize,
-    paragraphs: Vec<Paragraph>,
-}
-
-impl FileData {
-    pub fn new(paragaphs: Vec<Paragraph>) -> Self {
-        let mut word_count = 0;
-        for p in &paragaphs {
-            word_count += p.text.split_whitespace().count();
-        }
-        Self {
-            word_count: word_count,
-            paragraphs: paragaphs,
-        }
-    }
-
-    pub fn to_html(&self) -> String {
-        self.paragraphs
-            .iter()
-            .map(|p| format!("<p>{}</p>", p.text))
-            .collect::<Vec<String>>()
-            .join("")
-    }
-}
-
-#[derive(Debug)]
 struct Mistake {
-    paragraph: usize,
     start: usize,
     end: usize,
     suggestions: Vec<String>,
+}
+
+#[derive(Debug)]
+struct GrammarResponse {
+    token_limit: u32,
+    tokens_used: u32,
+    mistakes: Vec<Mistake>,
+}
+
+impl GrammarResponse {
+    pub fn new(response: Response) -> Result<Self> {
+        let token_limit = response.headers()["x-ratelimit-ai-credits-limit"]
+            .to_str()?
+            .parse::<u32>()?;
+        let tokens_used = token_limit
+            - response.headers()["x-ratelimit-ai-credits-remaining"]
+                .to_str()?
+                .parse::<u32>()?;
+
+        let response_data: Value = serde_json::from_str(&response.text()?)?;
+        let mut mistakes = Vec::new();
+
+        for mistake in response_data["mistakes"]
+            .as_array()
+            .context("failed parsing mistake array in response")?
+        {
+            mistakes.push(Mistake {
+                start: mistake["startOffset"]
+                    .to_string()
+                    .parse::<usize>()
+                    .context("failed parsing startOffset in response")?,
+                end: mistake["endOffset"]
+                    .to_string()
+                    .parse::<usize>()
+                    .context("failed parsing endOffset in response")?,
+                suggestions: mistake["suggestions"]
+                    .as_array()
+                    .context("failed parsing suggestion array in response")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .context("failed parsing suggestion to string in response")
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect(),
+            });
+        }
+
+        Ok(Self {
+            token_limit,
+            tokens_used,
+            mistakes,
+        })
+    }
 }
 
 fn read_api_key() -> Result<String> {
@@ -79,33 +99,20 @@ fn read_api_key() -> Result<String> {
     Ok(key.trim().to_owned())
 }
 
-fn parse_file(filename: &str) -> Result<FileData> {
+fn parse_file(filename: &str) -> Result<String> {
     if !(filename.ends_with(".txt") || filename.ends_with(".md")) {
         bail!("unsupported file type")
     }
     let content = fs::read_to_string(filename)
         .with_context(|| format!("could not read file {}", filename))?;
-    let mut line_index = 0;
-    let mut paragaphs = Vec::new();
-    for line in content.split("\n") {
-        if line.len() == 0 {
-            line_index += 1;
-            continue;
-        }
-        paragaphs.push(Paragraph {
-            line: line_index,
-            column: 0,
-            text: line.to_string(),
-        });
-        line_index += 1;
-    }
-    Ok(FileData::new(paragaphs))
+    Ok(content)
 }
 
-fn make_request(args: &Args, key: &str, text: String) -> Result<Response> {
+fn make_request(args: &Args, key: &str, text: &str) -> Result<Response> {
     let client = Client::new();
+    let html = format!("<p>{}</p>", html_escape::encode_text(text));
     let body = serde_json::json!({
-        "html": text,
+        "html": html,
         "language": args.language,
         "includeExplanations": false,
     });
@@ -120,11 +127,18 @@ fn make_request(args: &Args, key: &str, text: String) -> Result<Response> {
         .json(&body)
         .send()
         .context("failed making request to Scribens API")?;
+    if response.status() != 200 {
+        bail!(
+            "received status {} from Scribens API: {}",
+            response.status(),
+            response.text()?
+        );
+    }
     Ok(response)
 }
 
-fn make_token_usage(used: i32, limit: i32) -> String {
-    static PROGRESS_BAR_WIDTH: i32 = 40;
+fn make_token_usage(used: u32, limit: u32) -> String {
+    static PROGRESS_BAR_WIDTH: u32 = 40;
     let filled = (PROGRESS_BAR_WIDTH * used / limit).clamp(0, PROGRESS_BAR_WIDTH);
     let bar = format!(
         "[{}{}]",
@@ -134,72 +148,47 @@ fn make_token_usage(used: i32, limit: i32) -> String {
     format!("Tokens used: {}/{} {}", used, limit, bar)
 }
 
-fn parse_mistakes(data: String) -> Result<Vec<Mistake>> {
-    let data: Value = serde_json::from_str(&data).context("failed parsing returned JSON")?;
-    let mut mistakes = Vec::new();
-
-    for mistake in data["mistakes"].as_array().unwrap() {
-        mistakes.push(Mistake {
-            paragraph: mistake["paragraphIndex"]
-                .to_string()
-                .parse::<usize>()
-                .unwrap(),
-            start: mistake["startOffset"].to_string().parse::<usize>().unwrap(),
-            end: mistake["endOffset"].to_string().parse::<usize>().unwrap(),
-            suggestions: mistake["suggestions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect(),
-        });
-    }
-    Ok(mistakes)
-}
-
-fn print_mistakes(mistakes: &Vec<Mistake>, original: &FileData) {
-    if mistakes.len() == 0 {
+fn print_mistakes(mistakes: &Vec<Mistake>, original: &str) {
+    if mistakes.is_empty() {
         println!("No mistakes found");
         return;
     }
+    // The indexes are based on UTF-16 code points so extra work is needed
+    let original = original.encode_utf16().collect::<Vec<u16>>();
 
     for mistake in mistakes {
-        let paragraph = &original.paragraphs[mistake.paragraph];
-        let line = paragraph.line;
-        let column = paragraph.column + mistake.start;
-
-        let mut context = Vec::new();
-        for (i, c) in paragraph.text.chars().enumerate() {
-            if i == column {
-                context.append(&mut vec!['\x1b', '[', '3', '1', 'm']);
+        let mut context_start = 0;
+        for (i, c) in original.iter().enumerate() {
+            if i + 1 == mistake.start {
+                break;
             }
-            if i < column - 1 {
-                if c == ' ' {
-                    context = Vec::new();
-                } else {
-                    context.push(c);
-                }
-            } else if i > mistake.end + 1 {
-                if c == ' ' {
-                    break;
-                } else {
-                    context.push(c);
-                }
-            } else {
-                context.push(c);
-            }
-            if i == mistake.end - 1 {
-                context.append(&mut vec!['\x1b', '[', '0', 'm']);
+            if *c == ' ' as u16 {
+                context_start = i;
             }
         }
-
-        println!(
-            "In {}:{}: {}",
-            line + 1,
-            column + 1,
-            context.iter().collect::<String>()
+        let context_end = match original[mistake.end..]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == 0x0020_u16 /* space in UTF16 */)
+            .nth(1) // skip the space right after the mistake
+            .map(|(i, _)| i)
+        {
+            None => mistake.end,
+            Some(i) => mistake.end + i,
+        };
+        let context = format!(
+            "{}\x1b[31m{}\x1b[0m{}",
+            String::from_utf16(&original[context_start..mistake.start])
+                .unwrap()
+                .trim_start(),
+            String::from_utf16(&original[mistake.start..mistake.end]).unwrap(),
+            String::from_utf16(&original[mistake.end..context_end])
+                .unwrap()
+                .trim_end(),
         );
-        print!("Suggestions:");
+
+        println!("┃ {}", context.trim());
+        print!("┃ Suggestions:");
         for suggestion in &mistake.suggestions {
             print!(" \x1b[32m{}\x1b[0m", suggestion);
         }
@@ -212,17 +201,15 @@ fn main() -> Result<()> {
     let key = read_api_key()?;
 
     let data = parse_file(&args.file)?;
-    let result = make_request(&args, &key, data.to_html())?;
-    let tokens_max = result.headers()["x-ratelimit-ai-credits-limit"]
-        .to_str()?
-        .parse::<i32>()?;
-    let tokens_used = tokens_max
-        - result.headers()["x-ratelimit-ai-credits-remaining"]
-            .to_str()?
-            .parse::<i32>()?;
-    let mistakes = parse_mistakes(result.text()?)?;
-    print_mistakes(&mistakes, &data);
-    println!("\nTotal words: {}", data.word_count);
-    println!("{}", make_token_usage(tokens_used, tokens_max));
+    let response = GrammarResponse::new(make_request(&args, &key, &data)?)?;
+    print_mistakes(&response.mistakes, &data);
+    println!(
+        "\nTotal words: {}",
+        data.split_whitespace().collect::<Vec<&str>>().len()
+    );
+    println!(
+        "{}",
+        make_token_usage(response.tokens_used, response.token_limit)
+    );
     Ok(())
 }

@@ -6,5 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+html-escape = "0.3.1"
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }
 serde_json = "1.0.157"
